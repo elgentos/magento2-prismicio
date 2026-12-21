@@ -22,11 +22,17 @@ use Magento\UrlRewrite\Model\UrlFinderInterface;
 use Magento\UrlRewrite\Model\UrlPersistInterface;
 use Magento\UrlRewrite\Model\UrlRewriteFactory;
 use Magento\UrlRewrite\Service\V1\Data\UrlRewrite;
+use Prismic\Api as PrismicApi;
 use Psr\Log\LoggerInterface;
 use stdClass;
 
 class Url implements HttpPostActionInterface, CsrfAwareActionInterface
 {
+    /**
+     * Seconds to wait before each new attempt to fetch documents that were not found, about 10 seconds in total
+     */
+    private const RETRY_DELAYS = [3, 3, 4];
+
     private RequestInterface $request;
 
     private ConfigurationInterface $configuration;
@@ -60,7 +66,8 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
         UrlPersistInterface    $urlPersist,
         UrlRewriteResource     $urlRewriteResource,
         LoggerInterface        $logger,
-        GetStoreView           $getStoreView
+        GetStoreView           $getStoreView,
+        private readonly array $retryDelays = self::RETRY_DELAYS
     ) {
         $this->request = $request;
         $this->configuration = $configuration;
@@ -108,13 +115,7 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
             ]);
         }
 
-        $api = $this->apiFactory->create();
-        foreach ($documentIds as $documentId) {
-            $document = $api->getByID($documentId);
-            if (!$document) {
-                continue;
-            }
-
+        foreach ($this->getDocuments(array_values($documentIds)) as $document) {
             if (!in_array($document->type, $urlRewriteDocumentTypes)) {
                 continue;
             }
@@ -139,6 +140,71 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
         return $result->setData([
             'success' => true
         ]);
+    }
+
+    /**
+     * A just published document is not always available yet, so missing documents are fetched again a few times
+     *
+     * @param string[] $documentIds
+     * @return stdClass[]
+     */
+    private function getDocuments(array $documentIds): array
+    {
+        $documents = $this->fetchDocuments($documentIds);
+        foreach ($this->retryDelays as $delay) {
+            $missingIds = array_values(array_diff($documentIds, array_keys($documents)));
+            $documents += $missingIds ? $this->fetchDocumentsAfter($delay, $missingIds) : [];
+        }
+
+        return $documents;
+    }
+
+    /**
+     * @param int $delay Seconds
+     * @param string[] $documentIds
+     * @return array<string, stdClass>
+     */
+    private function fetchDocumentsAfter(int $delay, array $documentIds): array
+    {
+        sleep($delay);
+
+        return $this->fetchDocuments($documentIds);
+    }
+
+    /**
+     * A failing API counts as not found, so one failure does not stop the other documents and is retried
+     *
+     * @param string[] $documentIds
+     * @return array<string, stdClass> Found documents keyed by id
+     */
+    private function fetchDocuments(array $documentIds): array
+    {
+        try {
+            // A new instance on every attempt, PrismicApi::get() caches the API data with the master ref for 5 seconds
+            $api = $this->apiFactory->create();
+        } catch (Exception $exception) {
+            $this->logger->warning(sprintf('Prismic url webhook: API unavailable, %s', $exception->getMessage()));
+
+            return [];
+        }
+
+        return array_filter(array_combine(
+            $documentIds,
+            array_map(fn (string $documentId): ?stdClass => $this->fetchDocument($api, $documentId), $documentIds)
+        ));
+    }
+
+    private function fetchDocument(PrismicApi $api, string $documentId): ?stdClass
+    {
+        try {
+            return $api->getByID($documentId);
+        } catch (Exception $exception) {
+            $this->logger->warning(
+                sprintf('Prismic url webhook: could not fetch document "%s", %s', $documentId, $exception->getMessage())
+            );
+
+            return null;
+        }
     }
 
     protected function findUrlRewrite(stdClass $document, StoreInterface $store): ?UrlRewrite

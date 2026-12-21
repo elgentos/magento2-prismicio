@@ -10,12 +10,13 @@ use Elgentos\PrismicIO\Model\Api;
 use Magento\Framework\App\Request\Http as HttpRequest;
 use Magento\Framework\Controller\Result\Json;
 use Magento\Framework\Controller\ResultFactory;
-use Magento\Framework\Serialize\Serializer\Json as JsonSerializer;
 use Magento\Store\Api\Data\StoreInterface;
 use Magento\Store\Model\StoreManagerInterface;
-use Magento\UrlRewrite\Model\UrlFinderInterface;
+use Magento\UrlRewrite\Model\ResourceModel\UrlRewriteCollection;
+use Magento\UrlRewrite\Model\ResourceModel\UrlRewriteCollectionFactory;
 use Magento\UrlRewrite\Model\UrlPersistInterface;
-use Magento\UrlRewrite\Service\V1\Data\UrlRewrite;
+use Magento\UrlRewrite\Model\UrlRewrite;
+use Magento\UrlRewrite\Service\V1\Data\UrlRewrite as UrlRewriteData;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Prismic\Api as PrismicApi;
@@ -46,7 +47,13 @@ class UnpublishedTest extends TestCase
     /** @var array<int, mixed[]> Query options per call */
     private array $queries = [];
 
-    private UrlFinderInterface&MockObject $urlFinder;
+    /** @var array<int, mixed[]> Field and condition per filter on the url rewrite collection */
+    private array $collectionFilters = [];
+
+    private UrlRewriteCollection&MockObject $urlRewriteCollection;
+
+    /** @var int[] */
+    private array $expectedStoreIds = [];
 
     private UrlPersistInterface&MockObject $urlPersist;
 
@@ -79,14 +86,22 @@ class UnpublishedTest extends TestCase
         $apiFactory = $this->createMock(Api::class);
         $apiFactory->method('create')->willReturn($this->prismicApi);
 
-        $this->urlFinder = $this->createMock(UrlFinderInterface::class);
+        $this->urlRewriteCollection = $this->createMock(UrlRewriteCollection::class);
+        $this->urlRewriteCollection->method('addFieldToSelect')->willReturnSelf();
+        $this->urlRewriteCollection->method('addFieldToFilter')->willReturnCallback(
+            function (string $field, mixed $condition): UrlRewriteCollection {
+                $this->collectionFilters[] = [$field, $condition];
+
+                return $this->urlRewriteCollection;
+            }
+        );
         $this->urlPersist = $this->createMock(UrlPersistInterface::class);
         $this->logger = $this->createMock(LoggerInterface::class);
 
         $this->controller = new Unpublished(
             $request,
             $resultFactory,
-            $this->urlFinder,
+            $this->createUrlRewriteCollectionFactory(),
             $this->urlPersist,
             $this->createConfiguration(),
             $this->createStoreManager(),
@@ -105,7 +120,7 @@ class UnpublishedTest extends TestCase
 
         $this->urlPersist->expects($this->once())
             ->method('deleteByData')
-            ->with([UrlRewrite::URL_REWRITE_ID => [10]]);
+            ->with([UrlRewriteData::URL_REWRITE_ID => [10]]);
         $this->logger->expects($this->once())
             ->method('info')
             ->with($this->stringContains('"about-us"'));
@@ -167,7 +182,7 @@ class UnpublishedTest extends TestCase
 
         $this->urlPersist->expects($this->once())
             ->method('deleteByData')
-            ->with([UrlRewrite::URL_REWRITE_ID => [10]]);
+            ->with([UrlRewriteData::URL_REWRITE_ID => [10]]);
 
         $this->controller->execute();
     }
@@ -186,7 +201,7 @@ class UnpublishedTest extends TestCase
 
         $this->urlPersist->expects($this->once())
             ->method('deleteByData')
-            ->with([UrlRewrite::URL_REWRITE_ID => [11]]);
+            ->with([UrlRewriteData::URL_REWRITE_ID => [11]]);
         $this->result->expects($this->once())->method('setHttpResponseCode')->with(500);
         $this->result->expects($this->once())->method('setData')->with(['success' => false]);
 
@@ -204,12 +219,28 @@ class UnpublishedTest extends TestCase
 
         $this->urlPersist->expects($this->once())
             ->method('deleteByData')
-            ->with([UrlRewrite::URL_REWRITE_ID => [11]]);
+            ->with([UrlRewriteData::URL_REWRITE_ID => [11]]);
 
         $this->controller->execute();
 
         $this->assertSame('fresh-ref', $this->queries[0]['ref'] ?? null);
         $this->assertSame('en-gb', $this->queries[0]['lang'] ?? null);
+    }
+
+    public function testOnlyRewritesWithTheModuleTargetPathAreLoaded(): void
+    {
+        $this->givenUrlRewrites([]);
+
+        $this->controller->execute();
+
+        $this->assertSame(
+            [
+                ['entity_type', 'custom'],
+                ['store_id', ['in' => $this->expectedStoreIds]],
+                ['target_path', ['like' => 'prismicio/direct/page/type/%']]
+            ],
+            $this->collectionFilters
+        );
     }
 
     public function testAllPagesOfPublishedDocumentsAreRead(): void
@@ -227,7 +258,7 @@ class UnpublishedTest extends TestCase
 
         $this->urlPersist->expects($this->once())
             ->method('deleteByData')
-            ->with([UrlRewrite::URL_REWRITE_ID => [10]]);
+            ->with([UrlRewriteData::URL_REWRITE_ID => [10]]);
 
         $this->controller->execute();
     }
@@ -236,12 +267,12 @@ class UnpublishedTest extends TestCase
      * @param UrlRewrite[] $urlRewrites
      * @param int[] $storeIds Store views the rewrites are looked up for
      */
-    private function givenUrlRewrites(array $urlRewrites, array $storeIds = [self::STORE_ID, self::OTHER_STORE_ID]): void
-    {
-        $this->urlFinder->expects($this->once())
-            ->method('findAllByData')
-            ->with([UrlRewrite::ENTITY_TYPE => 'custom', UrlRewrite::STORE_ID => $storeIds])
-            ->willReturn($urlRewrites);
+    private function givenUrlRewrites(
+        array $urlRewrites,
+        array $storeIds = [self::STORE_ID, self::OTHER_STORE_ID]
+    ): void {
+        $this->urlRewriteCollection->expects($this->once())->method('getItems')->willReturn($urlRewrites);
+        $this->expectedStoreIds = $storeIds;
     }
 
     /**
@@ -285,13 +316,35 @@ class UnpublishedTest extends TestCase
         int $storeId = self::STORE_ID,
         ?string $targetPath = null
     ): UrlRewrite {
-        return new UrlRewrite([
-            UrlRewrite::URL_REWRITE_ID => $id,
-            UrlRewrite::ENTITY_TYPE => 'custom',
-            UrlRewrite::REQUEST_PATH => $uid,
-            UrlRewrite::TARGET_PATH => $targetPath ?? sprintf('prismicio/direct/page/type/%s/uid/%s', $type, $uid),
-            UrlRewrite::STORE_ID => $storeId
-        ], new JsonSerializer());
+        $urlRewrite = $this->getMockBuilder(UrlRewrite::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods([])
+            ->getMock();
+
+        return $urlRewrite->setData([
+            UrlRewriteData::URL_REWRITE_ID => $id,
+            UrlRewriteData::ENTITY_TYPE => 'custom',
+            UrlRewriteData::REQUEST_PATH => $uid,
+            UrlRewriteData::TARGET_PATH => $targetPath ?? sprintf('prismicio/direct/page/type/%s/uid/%s', $type, $uid),
+            UrlRewriteData::STORE_ID => $storeId
+        ]);
+    }
+
+    /**
+     * The factory is generated by Magento, so it only exists in an installed shop
+     *
+     * @return MockObject
+     */
+    private function createUrlRewriteCollectionFactory(): MockObject
+    {
+        // setMethods() works whether or not the class exists, onlyMethods() and addMethods() need one or the other
+        $factory = $this->getMockBuilder(UrlRewriteCollectionFactory::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['create'])
+            ->getMock();
+        $factory->method('create')->willReturn($this->urlRewriteCollection);
+
+        return $factory;
     }
 
     private function createStore(int $id, string $code): StoreInterface&MockObject

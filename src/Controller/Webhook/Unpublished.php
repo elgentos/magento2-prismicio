@@ -20,9 +20,10 @@ use Magento\Framework\Controller\ResultFactory;
 use Magento\Framework\Controller\ResultInterface;
 use Magento\Store\Api\Data\StoreInterface;
 use Magento\Store\Model\StoreManagerInterface;
-use Magento\UrlRewrite\Model\UrlFinderInterface;
+use Magento\UrlRewrite\Model\ResourceModel\UrlRewriteCollectionFactory;
 use Magento\UrlRewrite\Model\UrlPersistInterface;
-use Magento\UrlRewrite\Service\V1\Data\UrlRewrite;
+use Magento\UrlRewrite\Model\UrlRewrite;
+use Magento\UrlRewrite\Service\V1\Data\UrlRewrite as UrlRewriteData;
 use Prismic\Api as PrismicApi;
 use Prismic\Predicates;
 use Psr\Log\LoggerInterface;
@@ -38,6 +39,8 @@ class Unpublished implements HttpPostActionInterface, CsrfAwareActionInterface
     /**
      * Url::createUrlRewrite() points every rewrite it creates to this route
      */
+    private const TARGET_PATH_PREFIX = 'prismicio/direct/page/type/';
+
     private const TARGET_PATH_PATTERN = '#^prismicio/direct/page/type/(?<type>[^/]+)/uid/(?<uid>[^/]+)$#';
 
     private const ENTITY_TYPE_CUSTOM = 'custom';
@@ -50,7 +53,7 @@ class Unpublished implements HttpPostActionInterface, CsrfAwareActionInterface
     public function __construct(
         private readonly RequestInterface $request,
         private readonly ResultFactory $resultFactory,
-        private readonly UrlFinderInterface $urlFinder,
+        private readonly UrlRewriteCollectionFactory $urlRewriteCollectionFactory,
         private readonly UrlPersistInterface $urlPersist,
         private readonly ConfigurationInterface $configuration,
         private readonly StoreManagerInterface $storeManager,
@@ -166,11 +169,20 @@ class Unpublished implements HttpPostActionInterface, CsrfAwareActionInterface
             return [];
         }
 
+        // Filtering on the target path in the query keeps other custom rewrites, such as redirects, out of memory
+        $collection = $this->urlRewriteCollectionFactory->create()
+            ->addFieldToSelect([
+                UrlRewriteData::URL_REWRITE_ID,
+                UrlRewriteData::REQUEST_PATH,
+                UrlRewriteData::TARGET_PATH,
+                UrlRewriteData::STORE_ID
+            ])
+            ->addFieldToFilter(UrlRewriteData::ENTITY_TYPE, self::ENTITY_TYPE_CUSTOM)
+            ->addFieldToFilter(UrlRewriteData::STORE_ID, ['in' => array_keys($contentTypesByStore)])
+            ->addFieldToFilter(UrlRewriteData::TARGET_PATH, ['like' => self::TARGET_PATH_PREFIX . '%']);
+
         $urlRewrites = array_filter(
-            $this->urlFinder->findAllByData([
-                UrlRewrite::ENTITY_TYPE => self::ENTITY_TYPE_CUSTOM,
-                UrlRewrite::STORE_ID => array_keys($contentTypesByStore)
-            ]),
+            $collection->getItems(),
             fn (UrlRewrite $urlRewrite): bool => $this->isModuleUrlRewrite($urlRewrite, $contentTypesByStore)
         );
 
@@ -302,7 +314,7 @@ class Unpublished implements HttpPostActionInterface, CsrfAwareActionInterface
         }
 
         $this->urlPersist->deleteByData([
-            UrlRewrite::URL_REWRITE_ID => array_map(
+            UrlRewriteData::URL_REWRITE_ID => array_map(
                 fn (UrlRewrite $urlRewrite): int => (int) $urlRewrite->getUrlRewriteId(),
                 array_values($urlRewrites)
             )

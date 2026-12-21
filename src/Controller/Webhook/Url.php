@@ -22,6 +22,7 @@ use Magento\UrlRewrite\Model\UrlFinderInterface;
 use Magento\UrlRewrite\Model\UrlPersistInterface;
 use Magento\UrlRewrite\Model\UrlRewriteFactory;
 use Magento\UrlRewrite\Service\V1\Data\UrlRewrite;
+use Prismic\Api as PrismicApi;
 use Psr\Log\LoggerInterface;
 use stdClass;
 
@@ -65,7 +66,8 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
         UrlPersistInterface    $urlPersist,
         UrlRewriteResource     $urlRewriteResource,
         LoggerInterface        $logger,
-        GetStoreView           $getStoreView
+        GetStoreView           $getStoreView,
+        private readonly array $retryDelays = self::RETRY_DELAYS
     ) {
         $this->request = $request;
         $this->configuration = $configuration;
@@ -149,7 +151,7 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
     private function getDocuments(array $documentIds): array
     {
         $documents = $this->fetchDocuments($documentIds);
-        foreach (self::RETRY_DELAYS as $delay) {
+        foreach ($this->retryDelays as $delay) {
             $missingIds = array_values(array_diff($documentIds, array_keys($documents)));
             $documents += $missingIds ? $this->fetchDocumentsAfter($delay, $missingIds) : [];
         }
@@ -170,18 +172,39 @@ class Url implements HttpPostActionInterface, CsrfAwareActionInterface
     }
 
     /**
+     * A failing API counts as not found, so one failure does not stop the other documents and is retried
+     *
      * @param string[] $documentIds
      * @return array<string, stdClass> Found documents keyed by id
      */
     private function fetchDocuments(array $documentIds): array
     {
-        // A new instance on every attempt, PrismicApi::get() caches the API data with the master ref for 5 seconds
-        $api = $this->apiFactory->create();
+        try {
+            // A new instance on every attempt, PrismicApi::get() caches the API data with the master ref for 5 seconds
+            $api = $this->apiFactory->create();
+        } catch (Exception $exception) {
+            $this->logger->warning(sprintf('Prismic url webhook: API unavailable, %s', $exception->getMessage()));
+
+            return [];
+        }
 
         return array_filter(array_combine(
             $documentIds,
-            array_map(fn (string $documentId): ?stdClass => $api->getByID($documentId), $documentIds)
+            array_map(fn (string $documentId): ?stdClass => $this->fetchDocument($api, $documentId), $documentIds)
         ));
+    }
+
+    private function fetchDocument(PrismicApi $api, string $documentId): ?stdClass
+    {
+        try {
+            return $api->getByID($documentId);
+        } catch (Exception $exception) {
+            $this->logger->warning(
+                sprintf('Prismic url webhook: could not fetch document "%s", %s', $documentId, $exception->getMessage())
+            );
+
+            return null;
+        }
     }
 
     protected function findUrlRewrite(stdClass $document, StoreInterface $store): ?UrlRewrite

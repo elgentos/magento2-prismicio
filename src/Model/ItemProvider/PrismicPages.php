@@ -81,29 +81,50 @@ class PrismicPages implements ItemProviderInterface
         $sitemapContentTypes = $this->getSitemapContentTypes($store);
         $api = $this->apiFactory->create();
 
-        foreach ($sitemapContentTypes as $sitemapContentType) {
-            $localeDocuments = $api->query(
-                [Predicates::at('document.type', $sitemapContentType)],
-                [
-                    'lang' => $this->configuration->getContentLanguage($store),
-                    'pageSize' => $this->configuration->getApiPageSize($store)
-                ]
-            );
+        $languages = [$this->configuration->getContentLanguage($store)];
+        if ($this->configuration->hasContentLanguageFallback($store)) {
+            $languages[] = $this->configuration->getContentLanguageFallback($store);
+        }
 
-            foreach (range(1, $localeDocuments->total_pages) as $page) {
-                $documents = $api->query(
+        foreach ($sitemapContentTypes as $sitemapContentType) {
+            $documentIds = [];
+            foreach (array_unique($languages) as $language) {
+                $localeDocuments = $api->query(
                     [Predicates::at('document.type', $sitemapContentType)],
                     [
-                        'lang' => $this->configuration->getContentLanguage($store),
-                        'page' => $page,
+                        'lang' => $language,
                         'pageSize' => $this->configuration->getApiPageSize($store)
                     ]
                 );
 
-                $this->addDocumentsToSitemap(
-                    $this->filterDocumentsForSitemap($documents->results),
-                    $store
-                );
+                for ($page = 1; $page <= $localeDocuments->total_pages; $page++) {
+                    $documents = $api->query(
+                        [Predicates::at('document.type', $sitemapContentType)],
+                        [
+                            'lang' => $language,
+                            'page' => $page,
+                            'pageSize' => $this->configuration->getApiPageSize($store)
+                        ]
+                    );
+
+                    $results = [];
+                    foreach ($documents->results as $document) {
+                        if ($language !== $languages[0] && isset($documentIds[$document->id])) {
+                            continue;
+                        }
+
+                        $documentIds[$document->id] = true;
+                        foreach ($document->alternate_languages ?? [] as $alternateLanguage) {
+                            $documentIds[$alternateLanguage->id] = true;
+                        }
+                        $results[] = $document;
+                    }
+
+                    $this->addDocumentsToSitemap(
+                        $this->filterDocumentsForSitemap($results),
+                        $store
+                    );
+                }
             }
         }
 
